@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>E-ink navigatie</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;animation:none!important;transition:none!important}
+body{background:#fff;color:#000;font-family:sans-serif;font-size:20px;padding:16px;-webkit-tap-highlight-color:transparent}
+input,button{font:inherit;width:100%;padding:16px;border:3px solid #000;border-radius:0;background:#fff;color:#000;margin-bottom:10px}
+button{font-weight:bold}
+button.on{background:#000;color:#fff}
+.rij{display:flex;gap:8px}
+#arrow{font-size:45vw;line-height:1;text-align:center;font-weight:bold}
+#dist{font-size:18vw;font-weight:bold;text-align:center}
+#text{font-size:30px;text-align:center;margin:8px 0 16px;min-height:2.4em}
+#rest{border-top:3px solid #000;padding:12px 0;text-align:center}
+#msg{margin:8px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="start">
+  <input id="q" placeholder="Waar wil je heen?" enterkeyhint="search">
+  <div class="rij">
+    <button data-m="bike" class="on">Fiets</button>
+    <button data-m="foot">Lopen</button>
+    <button data-m="car">Auto</button>
+  </div>
+  <button id="zoek">Zoek bestemming</button>
+  <p id="msg"></p>
+  <div id="res"></div>
+</div>
+<div id="nav" hidden>
+  <div id="arrow"></div>
+  <div id="dist"></div>
+  <p id="text"></p>
+  <p id="rest"></p>
+  <button id="stop">Stop navigatie</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let mode='bike',pos=null,dest=null,steps=[],k=0,off=0,lastRoute=0,busy=false,watch=null,lock=null;
+const set=(id,t)=>{if($(id).textContent!==t)$(id).textContent=t};
+
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{
+  mode=b.dataset.m;
+  document.querySelectorAll('[data-m]').forEach(x=>x.className=x===b?'on':'');
+});
+
+function locate(){
+  if(watch!==null)return;
+  watch=navigator.geolocation.watchPosition(p=>{
+    pos=[p.coords.longitude,p.coords.latitude];
+    if(steps.length&&p.coords.accuracy<60)update();
+  },e=>set(steps.length?'text':'msg','Geen GPS: zet locatie aan en geef toestemming.'),
+  {enableHighAccuracy:true,maximumAge:2000});
+}
+
+async function search(){
+  const q=$('q').value.trim();
+  if(!q)return;
+  locate();set('msg','Zoeken…');$('res').textContent='';
+  try{
+    let u='https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=nl&q='+encodeURIComponent(q);
+    if(pos)u+=`&viewbox=${pos[0]-.3},${pos[1]+.2},${pos[0]+.3},${pos[1]-.2}`;
+    const list=await(await fetch(u)).json();
+    set('msg',list.length?'':'Niets gevonden. Voeg een plaatsnaam toe.');
+    list.forEach(r=>{
+      const b=document.createElement('button');
+      b.textContent=r.display_name.split(',').slice(0,4).join(',');
+      b.onclick=()=>begin([+r.lon,+r.lat]);
+      $('res').append(b);
+    });
+  }catch(e){set('msg','Zoeken mislukt. Controleer je internet.')}
+}
+$('zoek').onclick=search;
+$('q').onkeydown=e=>{if(e.key==='Enter')search()};
+
+async function route(){
+  busy=true;lastRoute=Date.now();
+  try{
+    const u=`https://routing.openstreetmap.de/routed-${mode}/route/v1/driving/${pos};${dest}?steps=true&overview=false&geometries=geojson`;
+    const d=await(await fetch(u)).json();
+    steps=d.routes[0].legs[0].steps;k=0;off=0;
+  }finally{busy=false}
+}
+
+async function begin(d){
+  dest=d;
+  if(!pos){set('msg','Wachten op GPS. Tik zo nog eens op je bestemming.');return}
+  set('msg','Route berekenen…');
+  try{await route()}catch(e){set('msg','Geen route gevonden. Probeer opnieuw.');return}
+  set('msg','');$('start').hidden=true;$('nav').hidden=false;
+  try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+  update();
+}
+
+// meters, platte benadering (nauwkeurig genoeg op korte afstand)
+function xy(c){return[(c[0]-pos[0])*111320*Math.cos(pos[1]*Math.PI/180),(c[1]-pos[1])*110540]}
+const len=(a,b)=>Math.hypot(b[0]-a[0],b[1]-a[1]);
+
+// dichtstbijzijnde punt van de route tussen stap van en tot
+function nearest(from,to){
+  let best={d:1e9};
+  for(let i=from;i<Math.min(to,steps.length);i++){
+    const c=steps[i].geometry.coordinates.map(xy);
+    for(let j=0;j<c.length-1;j++){
+      const a=c[j],b=c[j+1],dx=b[0]-a[0],dy=b[1]-a[1];
+      const t=Math.max(0,Math.min(1,-(a[0]*dx+a[1]*dy)/(dx*dx+dy*dy||1)));
+      const p=[a[0]+t*dx,a[1]+t*dy],d=Math.hypot(...p);
+      if(d<best.d){
+        let rem=len(p,b);
+        for(let m=j+1;m<c.length-1;m++)rem+=len(c[m],c[m+1]);
+        best={d,i,rem};
+      }
+    }
+  }
+  return best;
+}
+
+function arrow(s){
+  if(s.type==='arrive')return'◎';
+  if(s.type.includes('roundabout')||s.type==='rotary')return'↻';
+  return{'left':'←','right':'→','slight left':'↖','slight right':'↗','sharp left':'↙','sharp right':'↘','uturn':'↶'}[s.modifier]||'↑';
+}
+function words(s){
+  const m=s.maneuver,straat=s.name?' — '+s.name:'';
+  if(m.type==='arrive')return'Bestemming';
+  if(m.type.includes('roundabout')||m.type==='rotary')return'Rotonde'+(m.exit?`, afslag ${m.exit}`:'')+straat;
+  const r={'left':'Linksaf','right':'Rechtsaf','slight left':'Schuin links','slight right':'Schuin rechts','sharp left':'Scherp links','sharp right':'Scherp rechts','uturn':'Keer om'}[m.modifier]||'Rechtdoor';
+  return r+straat;
+}
+// grof afronden = minder schermverversingen
+const fmt=m=>m>=1000?(m/1000).toFixed(1).replace('.',',')+' km':m<30?'Nu':Math.round(m/(m>300?50:10))*(m>300?50:10)+' m';
+
+function update(){
+  let n=nearest(k,k+3);
+  if(n.d>50)n=nearest(0,steps.length);
+  if(n.d>60){
+    if(++off>=3&&!busy&&Date.now()-lastRoute>30000){
+      set('text','Nieuwe route berekenen…');
+      route().then(update).catch(()=>set('text','Van de route af, geen verbinding.'));
+    }
+    return;
+  }
+  off=0;k=n.i;
+  const next=steps[Math.min(k+1,steps.length-1)];
+  const total=n.rem+steps.slice(k+1).reduce((a,s)=>a+s.distance,0);
+  if(total<25){set('arrow','◎');set('dist','');set('text','Je bent er.');set('rest','');return}
+  set('arrow',arrow({type:next.maneuver.type,modifier:next.maneuver.modifier}));
+  set('dist',fmt(n.rem));
+  set('text',words(next));
+  set('rest','Nog '+(total<30?'30 m':fmt(total)));
+}
+
+$('stop').onclick=()=>{steps=[];$('nav').hidden=true;$('start').hidden=false;if(lock)lock.release()};
+document.onvisibilitychange=async()=>{if(steps.length&&!document.hidden)try{lock=await navigator.wakeLock.request('screen')}catch(e){}};
+locate();
+</script>
+</body>
+</html>
