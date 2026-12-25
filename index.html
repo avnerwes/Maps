@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>E-ink navigatie</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;animation:none!important;transition:none!important}
+body{background:#fff;color:#000;font-family:sans-serif;font-size:20px;padding:16px;-webkit-tap-highlight-color:transparent}
+input,button{font:inherit;width:100%;padding:16px;border:3px solid #000;border-radius:0;background:#fff;color:#000;margin-bottom:10px}
+button{font-weight:bold}
+button.on{background:#000;color:#fff}
+.rij{display:flex;gap:8px}
+#nav{position:fixed;inset:0;display:flex;flex-direction:column;background:#fff}
+#top{display:flex;align-items:center;gap:12px;padding:8px 12px;border-bottom:3px solid #000}
+#arrow{font-size:80px;line-height:1;font-weight:bold}
+#dist{font-size:44px;font-weight:bold}
+#text{font-size:22px}
+#map{flex:1;background:#eee}
+.leaflet-tile-pane{filter:grayscale(1) contrast(1.35) brightness(1.05)}
+.me{font-size:44px;line-height:44px;text-align:center;text-shadow:0 0 4px #fff,0 0 4px #fff}
+#bot{border-top:3px solid #000;padding:6px 12px}
+#info{display:flex;justify-content:space-between;align-items:baseline}
+#speed{font-size:34px;font-weight:bold}
+#prof{display:block;width:100%;height:50px}
+#stop{width:auto;padding:4px 10px;margin:0;font-size:16px}
+#msg{margin:8px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="start">
+  <input id="q" placeholder="Waar wil je heen?" enterkeyhint="search">
+  <div class="rij">
+    <button data-m="bike" class="on">Fiets</button>
+    <button data-m="foot">Lopen</button>
+    <button data-m="car">Auto</button>
+  </div>
+  <button id="zoek">Zoek bestemming</button>
+  <p id="msg"></p>
+  <div id="res"></div>
+</div>
+<div id="nav" hidden>
+  <div id="top"><div id="arrow"></div><div><div id="dist"></div><div id="text"></div></div></div>
+  <div id="map"></div>
+  <div id="bot">
+    <div id="info"><span id="speed">0 km/h</span><span id="rest"></span><span id="bat"></span><button id="stop">Stop</button></div>
+    <svg id="prof" viewBox="0 0 100 50" preserveAspectRatio="none"><path fill="#ccc" stroke="#000" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let mode='bike',pos=null,dest=null,steps=[],k=0,off=0,lastRoute=0,busy=false,watch=null,lock=null;
+const set=(id,t)=>{if($(id).textContent!==t)$(id).textContent=t};
+
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{
+  mode=b.dataset.m;
+  document.querySelectorAll('[data-m]').forEach(x=>x.className=x===b?'on':'');
+});
+
+function locate(){
+  if(watch!==null)return;
+  watch=navigator.geolocation.watchPosition(p=>{
+    pos=[p.coords.longitude,p.coords.latitude];
+    set('speed',Math.round((p.coords.speed||0)*3.6)+' km/h');
+    if(steps.length&&p.coords.accuracy<60){follow(p.coords.heading);update()}
+  },e=>set(steps.length?'text':'msg','Geen GPS: zet locatie aan en geef toestemming.'),
+  {enableHighAccuracy:true,maximumAge:2000});
+}
+
+async function search(){
+  const q=$('q').value.trim();
+  if(!q)return;
+  locate();set('msg','Zoeken…');$('res').textContent='';
+  try{
+    let u='https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=nl&q='+encodeURIComponent(q);
+    if(pos)u+=`&viewbox=${pos[0]-.3},${pos[1]+.2},${pos[0]+.3},${pos[1]-.2}`;
+    const list=await(await fetch(u)).json();
+    set('msg',list.length?'':'Niets gevonden. Voeg een plaatsnaam toe.');
+    list.forEach(r=>{
+      const b=document.createElement('button');
+      b.textContent=r.display_name.split(',').slice(0,4).join(',');
+      b.onclick=()=>begin([+r.lon,+r.lat]);
+      $('res').append(b);
+    });
+  }catch(e){set('msg','Zoeken mislukt. Controleer je internet.')}
+}
+$('zoek').onclick=search;
+$('q').onkeydown=e=>{if(e.key==='Enter')search()};
+
+async function route(){
+  busy=true;lastRoute=Date.now();
+  try{
+    const u=`https://routing.openstreetmap.de/routed-${mode}/route/v1/driving/${pos};${dest}?steps=true&overview=false&geometries=geojson`;
+    const d=await(await fetch(u)).json();
+    steps=d.routes[0].legs[0].steps;k=0;off=0;
+    if(map)draw();
+  }finally{busy=false}
+}
+
+async function begin(d){
+  dest=d;
+  if(!pos){set('msg','Wachten op GPS. Tik zo nog eens op je bestemming.');return}
+  set('msg','Route berekenen…');
+  try{await route()}catch(e){set('msg','Geen route gevonden. Probeer opnieuw.');return}
+  set('msg','');$('start').hidden=true;$('nav').hidden=false;
+  initMap();draw();follow();
+  try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+  update();
+}
+
+let map,line,me,head=0;
+function initMap(){
+  if(map){map.invalidateSize();return}
+  map=L.map('map',{zoomControl:false,zoomAnimation:false,fadeAnimation:false,markerZoomAnimation:false,inertia:false}).setView([pos[1],pos[0]],16);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+  line=L.polyline([],{color:'#000',weight:9,opacity:1}).addTo(map);
+  me=L.marker([pos[1],pos[0]],{icon:L.divIcon({className:'',iconSize:[44,44],html:'<div class="me">▲</div>'})}).addTo(map);
+}
+function draw(){
+  const c=steps.flatMap(s=>s.geometry.coordinates);
+  line.setLatLngs(c.map(x=>[x[1],x[0]]));
+  profile(c);
+}
+// kaart alleen verschuiven als de pijl ver van het midden is
+function follow(h){
+  if(!map)return;
+  const ll=[pos[1],pos[0]];
+  me.setLatLng(ll);
+  if(h!=null&&!isNaN(h)&&Math.abs(h-head)>15)head=h;
+  const el=me.getElement().firstChild;el.style.transform=`rotate(${head}deg)`;
+  const p=map.latLngToContainerPoint(ll),z=map.getSize();
+  if(Math.abs(p.x-z.x/2)>z.x*.25||Math.abs(p.y-z.y/2)>z.y*.25)map.setView(ll,map.getZoom(),{animate:false});
+}
+async function profile(c){
+  const path=document.querySelector('#prof path');path.setAttribute('d','');
+  try{
+    const n=Math.min(80,c.length),q=[...Array(n)].map((_,i)=>c[Math.round(i*(c.length-1)/(n-1||1))]);
+    const d=await(await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${q.map(x=>x[1])}&longitude=${q.map(x=>x[0])}`)).json();
+    const h=d.elevation,lo=Math.min(...h),span=Math.max(20,Math.max(...h)-lo);
+    path.setAttribute('d','M0 50'+h.map((v,i)=>`L${i*100/(h.length-1)} ${45-(v-lo)/span*40}`).join('')+'L100 50');
+  }catch(e){}
+}
+navigator.getBattery?.().then(b=>{const f=()=>set('bat',Math.round(b.level*100)+'% accu');b.onlevelchange=f;f()});
+
+// meters, platte benadering (nauwkeurig genoeg op korte afstand)
+function xy(c){return[(c[0]-pos[0])*111320*Math.cos(pos[1]*Math.PI/180),(c[1]-pos[1])*110540]}
+const len=(a,b)=>Math.hypot(b[0]-a[0],b[1]-a[1]);
+
+// dichtstbijzijnde punt van de route tussen stap van en tot
+function nearest(from,to){
+  let best={d:1e9};
+  for(let i=from;i<Math.min(to,steps.length);i++){
+    const c=steps[i].geometry.coordinates.map(xy);
+    for(let j=0;j<c.length-1;j++){
+      const a=c[j],b=c[j+1],dx=b[0]-a[0],dy=b[1]-a[1];
+      const t=Math.max(0,Math.min(1,-(a[0]*dx+a[1]*dy)/(dx*dx+dy*dy||1)));
+      const p=[a[0]+t*dx,a[1]+t*dy],d=Math.hypot(...p);
+      if(d<best.d){
+        let rem=len(p,b);
+        for(let m=j+1;m<c.length-1;m++)rem+=len(c[m],c[m+1]);
+        best={d,i,rem};
+      }
+    }
+  }
+  return best;
+}
+
+function arrow(s){
+  if(s.type==='arrive')return'◎';
+  if(s.type.includes('roundabout')||s.type==='rotary')return'↻';
+  return{'left':'←','right':'→','slight left':'↖','slight right':'↗','sharp left':'↙','sharp right':'↘','uturn':'↶'}[s.modifier]||'↑';
+}
+function words(s){
+  const m=s.maneuver,straat=s.name?' — '+s.name:'';
+  if(m.type==='arrive')return'Bestemming';
+  if(m.type.includes('roundabout')||m.type==='rotary')return'Rotonde'+(m.exit?`, afslag ${m.exit}`:'')+straat;
+  const r={'left':'Linksaf','right':'Rechtsaf','slight left':'Schuin links','slight right':'Schuin rechts','sharp left':'Scherp links','sharp right':'Scherp rechts','uturn':'Keer om'}[m.modifier]||'Rechtdoor';
+  return r+straat;
+}
+// grof afronden = minder schermverversingen
+const fmt=m=>m>=1000?(m/1000).toFixed(1).replace('.',',')+' km':m<30?'Nu':Math.round(m/(m>300?50:10))*(m>300?50:10)+' m';
+
+function update(){
+  let n=nearest(k,k+3);
+  if(n.d>50)n=nearest(0,steps.length);
+  if(n.d>60){
+    if(++off>=3&&!busy&&Date.now()-lastRoute>30000){
+      set('text','Nieuwe route berekenen…');
+      route().then(update).catch(()=>set('text','Van de route af, geen verbinding.'));
+    }
+    return;
+  }
+  off=0;k=n.i;
+  const next=steps[Math.min(k+1,steps.length-1)];
+  const total=n.rem+steps.slice(k+1).reduce((a,s)=>a+s.distance,0);
+  if(total<25){set('arrow','◎');set('dist','');set('text','Je bent er.');set('rest','');return}
+  set('arrow',arrow({type:next.maneuver.type,modifier:next.maneuver.modifier}));
+  set('dist',fmt(n.rem));
+  set('text',words(next));
+  set('rest','Nog '+(total<30?'30 m':fmt(total)));
+}
+
+$('stop').onclick=()=>{steps=[];$('nav').hidden=true;$('start').hidden=false;if(lock)lock.release()};
+document.onvisibilitychange=async()=>{if(steps.length&&!document.hidden)try{lock=await navigator.wakeLock.request('screen')}catch(e){}};
+locate();
+</script>
+</body>
+</html>
